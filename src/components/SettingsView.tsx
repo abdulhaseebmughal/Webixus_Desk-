@@ -4,11 +4,19 @@ import { formatFullDayDate } from '../utils/date';
 import { validateAndNormalizeState } from '../utils/storage';
 import { MoonIcon, SunIcon } from './Icons';
 
+export type DbSyncStatus = 'local' | 'connected' | 'saving' | 'error';
+
 export function SettingsView({
   state,
   todayYmd,
+  dbStatus,
+  dbName,
+  dbError,
+  authRequired,
   notificationPermission,
   onSetTheme,
+  onSyncNow,
+  onLockApp,
   onEnableNotifications,
   onToggleNotificationsEnabled,
   onSendTestNotification,
@@ -16,8 +24,14 @@ export function SettingsView({
 }: {
   state: AppState;
   todayYmd: string;
+  dbStatus: DbSyncStatus;
+  dbName: string;
+  dbError: string;
+  authRequired: boolean;
   notificationPermission: NotificationPermission | 'unsupported';
   onSetTheme: (theme: ThemeMode) => void;
+  onSyncNow: () => void;
+  onLockApp: () => void;
   onEnableNotifications: () => void;
   onToggleNotificationsEnabled: (enabled: boolean) => void;
   onSendTestNotification: () => void;
@@ -70,7 +84,7 @@ export function SettingsView({
       <header className="wd-page-head">
         <div>
           <h1 className="wd-h1">Settings</h1>
-          <p className="wd-subtitle">Theme and reminders and backup options</p>
+          <p className="wd-subtitle">Theme and reminders and database backup</p>
         </div>
       </header>
 
@@ -160,14 +174,51 @@ export function SettingsView({
           )}
         </section>
 
-        <section className="wd-card wd-stack" style={{ gap: 10 }}>
-          <h2 className="wd-h2">Saving and Sync</h2>
-          <p style={{ margin: 0 }}>
-            Everything saves automatically in your browser storage so nothing disappears on refresh or when closing the app
-          </p>
+        <section className="wd-card wd-stack" style={{ gap: 12 }}>
+          <h2 className="wd-h2">Database and Saving</h2>
+
+          {dbStatus === 'connected' && (
+            <div className="wd-alert wd-alert-accent">
+              MongoDB connected to database {dbName}
+            </div>
+          )}
+
+          {dbStatus === 'saving' && (
+            <div className="wd-alert wd-alert-accent">
+              Saving changes to MongoDB
+            </div>
+          )}
+
+          {dbStatus === 'error' && (
+            <div className="wd-alert wd-alert-danger">
+              {dbError || 'Could not reach MongoDB'}
+            </div>
+          )}
+
+          {dbStatus === 'local' && (
+            <p style={{ margin: 0 }}>
+              Browser storage is active on this device
+            </p>
+          )}
+
           <p className="wd-hint" style={{ margin: 0 }}>
-            No private cloud database with login is connected right now so saved items stay on this device browser unless you transfer a backup file
+            {dbStatus === 'local'
+              ? 'Add MONGODB_URI in Vercel Environment Variables to sync automatically with MongoDB across phone and laptop'
+              : 'All changes save automatically to MongoDB and cache in your browser for fast loading'}
           </p>
+
+          {(dbStatus === 'connected' || dbStatus === 'error') && (
+            <div className="wd-row">
+              <button type="button" className="wd-btn" onClick={onSyncNow}>
+                Sync Now
+              </button>
+              {authRequired && (
+                <button type="button" className="wd-btn" onClick={onLockApp}>
+                  Lock App
+                </button>
+              )}
+            </div>
+          )}
         </section>
 
         <section className="wd-card wd-stack" style={{ gap: 14 }}>

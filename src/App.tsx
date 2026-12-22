@@ -10,8 +10,9 @@ import { FollowupsView } from './components/FollowupsView';
 import { GlobalSearchBar } from './components/GlobalSearchBar';
 import { CloseIcon, MenuIcon, MoonIcon, PlusIcon, SunIcon } from './components/Icons';
 import { LibraryView } from './components/LibraryView';
-import { SettingsView } from './components/SettingsView';
+import { SettingsView, type DbSyncStatus } from './components/SettingsView';
 import { TodayView } from './components/TodayView';
+import { UnlockScreen } from './components/UnlockScreen';
 import { WebixusLogo } from './components/WebixusLogo';
 import type {
   AppState,
@@ -29,6 +30,12 @@ import type {
 import { getGreetingKarachi, getTodayKarachi } from './utils/date';
 import { buildTodaySummary, type GlobalSearchResult } from './utils/reminders';
 import {
+  fetchAuthStatus,
+  fetchRemoteDeskState,
+  lockDeskPasscode,
+  saveRemoteDeskState,
+} from './utils/remote';
+import {
   generateId,
   loadHydratedState,
   loadInitialStateSync,
@@ -36,6 +43,16 @@ import {
 } from './utils/storage';
 
 const NOTIFIED_DATE_KEY = 'webixus_desk_notified_date';
+
+function countTotalItems(s: AppState): number {
+  return (
+    s.followups.length +
+    s.prompts.length +
+    s.strategies.length +
+    s.ideas.length +
+    s.boards.length
+  );
+}
 
 function getBrowserNotificationPermission(): NotificationPermission | 'unsupported' {
   if (typeof window === 'undefined' || !('Notification' in window)) {
@@ -82,53 +99,183 @@ export default function App() {
   const [undoAction, setUndoAction] = useState<UndoAction | null>(null);
   const undoTimerRef = useRef<number | null>(null);
 
+  // MongoDB & optional passcode lock sync state
+  const [dbStatus, setDbStatus] = useState<DbSyncStatus>('local');
+  const [dbName, setDbName] = useState('webixus_desk');
+  const [dbError, setDbError] = useState('');
+  const [locked, setLocked] = useState(false);
+  const [authRequired, setAuthRequired] = useState(false);
+  const [migrationCandidate, setMigrationCandidate] = useState<AppState | null>(null);
+  const dbStatusRef = useRef<DbSyncStatus>('local');
+  const pendingSyncRef = useRef<AppState | null>(null);
+  const syncTimerRef = useRef<number | null>(null);
+  const syncInFlightRef = useRef(false);
+
+  useEffect(() => {
+    dbStatusRef.current = dbStatus;
+  }, [dbStatus]);
+
+  const flushRemoteSave = useCallback(async () => {
+    if (syncInFlightRef.current) return;
+    syncInFlightRef.current = true;
+    try {
+      while (pendingSyncRef.current) {
+        const snapshot = pendingSyncRef.current;
+        pendingSyncRef.current = null;
+        setDbStatus('saving');
+        const res = await saveRemoteDeskState(snapshot);
+        if (res.status === 'locked') {
+          setLocked(true);
+          setAuthRequired(true);
+          setDbStatus('error');
+          break;
+        }
+        if (res.status === 'unconfigured') {
+          setDbStatus('local');
+          setDbError('');
+          break;
+        }
+        if (res.status === 'error') {
+          setDbStatus('error');
+          setDbError(res.error);
+          break;
+        }
+        setDbStatus('connected');
+        setDbName(res.database);
+        setDbError('');
+      }
+    } finally {
+      syncInFlightRef.current = false;
+    }
+  }, []);
+
+  const scheduleRemoteSave = useCallback(
+    (nextState: AppState) => {
+      if (dbStatusRef.current === 'local') return;
+      pendingSyncRef.current = nextState;
+      if (syncTimerRef.current !== null) {
+        window.clearTimeout(syncTimerRef.current);
+      }
+      syncTimerRef.current = window.setTimeout(() => {
+        syncTimerRef.current = null;
+        void flushRemoteSave();
+      }, 250);
+    },
+    [flushRemoteSave]
+  );
+
+  const syncFromRemote = useCallback(async (isInitial: boolean) => {
+    const [remote, auth] = await Promise.all([fetchRemoteDeskState(), fetchAuthStatus()]);
+    setAuthRequired(auth.authRequired);
+
+    if (remote.status === 'locked') {
+      setLocked(true);
+      setDbStatus('connected');
+      return;
+    }
+
+    if (remote.status === 'unconfigured') {
+      setLocked(false);
+      setDbStatus('local');
+      setDbError('');
+      return;
+    }
+
+    if (remote.status === 'error') {
+      setLocked(false);
+      setDbStatus('error');
+      setDbError(remote.error);
+      return;
+    }
+
+    setLocked(false);
+    setDbStatus('connected');
+    setDbName(remote.database);
+    setDbError('');
+
+    if (pendingSyncRef.current || syncInFlightRef.current) return;
+
+    const currentLocal = stateRef.current;
+    if (
+      isInitial &&
+      countTotalItems(remote.state) === 0 &&
+      countTotalItems(currentLocal) > 0 &&
+      !hasUserMutatedRef.current
+    ) {
+      setMigrationCandidate(currentLocal);
+    }
+
+    setState(remote.state);
+    stateRef.current = remote.state;
+    persistState(remote.state);
+    setActiveBoardId((curr) =>
+      curr && remote.state.boards.some((b) => b.id === curr)
+        ? curr
+        : remote.state.boards[0]?.id ?? null
+    );
+  }, []);
+
   // Sync theme attribute to <html>
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', state.theme);
   }, [state.theme]);
 
-  // Hydrate from IndexedDB on startup
+  // Hydrate from IndexedDB first for instant display, then sync with MongoDB if configured
   useEffect(() => {
     let active = true;
     loadHydratedState().then((loaded) => {
       if (!active || hasUserMutatedRef.current) return;
       setState(loaded);
+      stateRef.current = loaded;
       setActiveBoardId((curr) => curr ?? loaded.boards[0]?.id ?? null);
+      void syncFromRemote(true);
     });
     return () => {
       active = false;
     };
-  }, []);
+  }, [syncFromRemote]);
 
-  // Re-check Asia/Karachi date and time-of-day greeting on mount, visibility change, focus, and every minute
+  // Re-check Asia/Karachi date, time-of-day greeting, and MongoDB sync on focus
   useEffect(() => {
-    const refreshClock = () => {
+    const refreshClockAndSync = () => {
       const nextDate = getTodayKarachi();
       const nextGreeting = getGreetingKarachi();
       setTodayYmd((prev) => (prev === nextDate ? prev : nextDate));
       setGreeting((prev) => (prev === nextGreeting ? prev : nextGreeting));
       setNotifPermission(getBrowserNotificationPermission());
+      if (
+        document.visibilityState === 'visible' &&
+        dbStatusRef.current === 'connected' &&
+        !pendingSyncRef.current &&
+        !syncInFlightRef.current
+      ) {
+        void syncFromRemote(false);
+      }
     };
-    refreshClock();
-    const interval = window.setInterval(refreshClock, 60000);
-    window.addEventListener('focus', refreshClock);
-    document.addEventListener('visibilitychange', refreshClock);
+    refreshClockAndSync();
+    const interval = window.setInterval(refreshClockAndSync, 60000);
+    window.addEventListener('focus', refreshClockAndSync);
+    document.addEventListener('visibilitychange', refreshClockAndSync);
     return () => {
       window.clearInterval(interval);
-      window.removeEventListener('focus', refreshClock);
-      document.removeEventListener('visibilitychange', refreshClock);
+      window.removeEventListener('focus', refreshClockAndSync);
+      document.removeEventListener('visibilitychange', refreshClockAndSync);
     };
-  }, []);
+  }, [syncFromRemote]);
 
-  const updateAppState = useCallback((updater: (prev: AppState) => AppState) => {
-    hasUserMutatedRef.current = true;
-    setState((prev) => {
-      const next = updater(prev);
-      stateRef.current = next;
-      persistState(next);
-      return next;
-    });
-  }, []);
+  const updateAppState = useCallback(
+    (updater: (prev: AppState) => AppState) => {
+      hasUserMutatedRef.current = true;
+      setState((prev) => {
+        const next = updater(prev);
+        stateRef.current = next;
+        persistState(next);
+        scheduleRemoteSave(next);
+        return next;
+      });
+    },
+    [scheduleRemoteSave]
+  );
 
   const showUndo = useCallback((label: string, restore: () => void) => {
     if (undoTimerRef.current !== null) {
@@ -551,6 +698,19 @@ export default function App() {
     ? state.followups.find((p) => p.id === viewingPersonId) ?? null
     : null;
 
+  if (locked) {
+    return (
+      <UnlockScreen
+        theme={state.theme}
+        onToggleTheme={handleToggleTheme}
+        onUnlocked={() => {
+          setLocked(false);
+          void syncFromRemote(true);
+        }}
+      />
+    );
+  }
+
   const renderSidebarNav = () => (
     <>
       <button
@@ -726,6 +886,53 @@ export default function App() {
         </aside>
 
         <main className="wd-main">
+          {dbStatus === 'error' && (
+            <div className="wd-alert wd-alert-danger wd-row-between" style={{ marginBottom: 18 }}>
+              <span>{dbError || 'Could not reach MongoDB'}</span>
+              <button
+                type="button"
+                className="wd-btn wd-btn-sm"
+                onClick={() => {
+                  pendingSyncRef.current = stateRef.current;
+                  void flushRemoteSave();
+                }}
+              >
+                Retry Sync
+              </button>
+            </div>
+          )}
+
+          {migrationCandidate && dbStatus === 'connected' && (
+            <div className="wd-card wd-row-between" style={{ marginBottom: 18 }}>
+              <div>
+                <div style={{ fontWeight: 600 }}>Saved browser items found</div>
+                <div className="wd-hint">
+                  Copy your existing local browser items into your MongoDB database
+                </div>
+              </div>
+              <div className="wd-row">
+                <button
+                  type="button"
+                  className="wd-btn wd-btn-primary"
+                  onClick={() => {
+                    const candidate = migrationCandidate;
+                    setMigrationCandidate(null);
+                    updateAppState(() => candidate);
+                  }}
+                >
+                  Save to MongoDB
+                </button>
+                <button
+                  type="button"
+                  className="wd-btn"
+                  onClick={() => setMigrationCandidate(null)}
+                >
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          )}
+
           {section === 'today' && (
             <TodayView
               todayYmd={todayYmd}
@@ -794,8 +1001,20 @@ export default function App() {
             <SettingsView
               state={state}
               todayYmd={todayYmd}
+              dbStatus={dbStatus}
+              dbName={dbName}
+              dbError={dbError}
+              authRequired={authRequired}
               notificationPermission={notifPermission}
               onSetTheme={handleSetTheme}
+              onSyncNow={() => {
+                pendingSyncRef.current = stateRef.current;
+                void flushRemoteSave();
+              }}
+              onLockApp={async () => {
+                await lockDeskPasscode();
+                setLocked(true);
+              }}
               onEnableNotifications={handleEnableNotifications}
               onToggleNotificationsEnabled={(enabled) =>
                 updateAppState((prev) => ({ ...prev, notificationsEnabled: enabled }))
